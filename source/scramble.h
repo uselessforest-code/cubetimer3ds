@@ -9,3 +9,12 @@ void scramble_generate(CubeEvent ev, char *out);       /* out: SCRAMBLE_LEN byte
 int  event_cube_size(CubeEvent ev);                    /* 2..7, or 0 if not an NxN cube */
 /* net[face][row*n+col] = colour 0..5; face order U R F D L B */
 void cube_net(int n, const char *scramble, uint8_t net[6][49]);
+
+/* ---------- last-layer trainer: cases 0..20 are PLL, 21..77 are OLL 1..57 ---------- */
+#define PLL_COUNT 21
+#define OLL_COUNT 57
+#define CASE_COUNT (PLL_COUNT + OLL_COUNT)
+const char *case_name(int id);
+const char *case_alg(int id);
+void case_setup(int id, char *out);         /* face turns that create the case (for diagrams) */
+void trainer_scramble(int id, char *out);   /* disguised scramble; needs scramble_init */

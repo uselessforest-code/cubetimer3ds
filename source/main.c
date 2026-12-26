@@ -20,11 +20,12 @@
 #define C_RED   RGB(235,75,75)
 #define C_YELL  RGB(245,200,60)
 
-typedef enum { TAB_TIMER, TAB_TIMES, TAB_STATS, TAB_SESS, TAB_SET, TAB_COUNT } Tab;
+typedef enum { TAB_TIMER, TAB_TRAIN, TAB_TIMES, TAB_STATS, TAB_SESS, TAB_SET, TAB_COUNT } Tab;
 typedef enum { T_IDLE, T_ARM_INSPECT, T_INSPECT, T_HOLD, T_RUN, T_STOPPED } TState;
 typedef enum { A_NONE, A_TAB, A_PLUS2, A_DNF, A_DEL, A_SCRAMBLE, A_ROW, A_BACK, A_UP, A_DOWN,
     A_SES, A_NEW, A_RENAME, A_EVENT, A_DELSES, A_CLEAR, A_EXPORT, A_INSP, A_HIDE, A_HOLDM, A_HOLDP,
-    A_YES, A_NO } Action;
+    A_YES, A_NO,
+    A_SET, A_ALL, A_NONE_SEL, A_CASE, A_PRACTICE, A_PICK, A_UNDO, A_SKIP } Action;
 typedef enum { ASK_NONE, ASK_DELSOLVE, ASK_DELSES, ASK_CLEAR } Ask;
 
 static Data db;
@@ -39,11 +40,26 @@ static char scramble[SCRAMBLE_LEN], toast[80];
 static u64 toast_until;
 static bool need_scramble = true;
 
+/* ---------- trainer state ---------- */
+#define TRAIN_PATH DIR_PATH "/trainer.txt"
+typedef struct { int sel, count, best; long long sum; } CaseStat;
+static CaseStat tr[CASE_COUNT], undo_stat;
+static bool picking = true;
+static int pick_set, shown_case, train_case = -1, last_case = -1, last_ms, undo_case = -1;
+static bool training(void) { return tab == TAB_TRAIN && !picking; }
+static int selected_count(void) { int n = 0; for (int i = 0; i < CASE_COUNT; i++) n += tr[i].sel; return n; }
+static int next_case(void) {
+    int list[CASE_COUNT], n = 0;
+    for (int i = 0; i < CASE_COUNT; i++) if (tr[i].sel && (i != last_case || selected_count() == 1)) list[n++] = i;
+    return n ? list[rand() % n] : -1;
+}
+
 /* ---------- scramble worker ---------- */
 static LightEvent w_go;
 static int w_state;                 /* 0 idle, 1 working, 2 done */
 static int w_quit;
 static CubeEvent w_ev;
+static int w_case = -1;             /* trainer case, or -1 for a normal scramble */
 static char w_buf[SCRAMBLE_LEN];
 static u32 w_seed;
 static void worker(void *arg) {
@@ -52,24 +68,30 @@ static void worker(void *arg) {
     for (;;) {
         LightEvent_Wait(&w_go);
         if (__atomic_load_n(&w_quit, __ATOMIC_ACQUIRE)) return;
-        scramble_generate(w_ev, w_buf);
+        if (w_case >= 0) trainer_scramble(w_case, w_buf);
+        else scramble_generate(w_ev, w_buf);
         __atomic_store_n(&w_state, 2, __ATOMIC_RELEASE);
     }
 }
 static Session *cur(void) { return &db.ses[db.set.current]; }
+static void new_scramble(void) { need_scramble = true; scramble[0] = 0; }
 static void pump_scramble(void) {
+    static bool was;
+    if (training() != was) { was = training(); new_scramble(); }
     int st = __atomic_load_n(&w_state, __ATOMIC_ACQUIRE);
     if (st == 2) {
-        if (need_scramble && w_ev == cur()->ev) { strcpy(scramble, w_buf); need_scramble = false; }
+        bool fits = training() ? w_case >= 0 && tr[w_case].sel : w_case < 0 && w_ev == cur()->ev;
+        if (need_scramble && fits) { strcpy(scramble, w_buf); train_case = w_case; need_scramble = false; }
         w_state = st = 0;
     }
     if (st == 0 && need_scramble) {
         w_ev = cur()->ev;
+        w_case = training() ? next_case() : -1;
+        if (training() && w_case < 0) return;
         __atomic_store_n(&w_state, 1, __ATOMIC_RELEASE);
         LightEvent_Signal(&w_go);
     }
 }
-static void new_scramble(void) { need_scramble = true; scramble[0] = 0; }
 
 /* ---------- cached statistics ---------- */
 static const int SIZES[6] = {1,3,5,12,50,100};
@@ -94,9 +116,27 @@ static void changed(void) {
     if (!data_save(&db, SAVE_PATH)) say("SAVE FAILED - check the SD card");
 }
 
+static void save_trainer(void) {
+    FILE *f = fopen(TRAIN_PATH ".tmp", "w");
+    if (!f) { say("SAVE FAILED - check the SD card"); return; }
+    for (int i = 0; i < CASE_COUNT; i++) fprintf(f, "%d %d %d %d %lld\n", i, tr[i].sel, tr[i].count, tr[i].best, tr[i].sum);
+    if (fclose(f)) { say("SAVE FAILED - check the SD card"); return; }
+    remove(TRAIN_PATH);
+    rename(TRAIN_PATH ".tmp", TRAIN_PATH);
+}
+static void load_trainer(void) {
+    FILE *f = fopen(TRAIN_PATH, "r");
+    if (!f) f = fopen(TRAIN_PATH ".tmp", "r");
+    if (!f) { for (int i = 0; i < PLL_COUNT; i++) tr[i].sel = 1; return; }
+    int i, sel, count, best; long long sum;
+    while (fscanf(f, "%d %d %d %d %lld", &i, &sel, &count, &best, &sum) == 5)
+        if (i >= 0 && i < CASE_COUNT) tr[i] = (CaseStat){sel != 0, count, best, sum};
+    fclose(f);
+}
+
 /* ---------- drawing ---------- */
 static C2D_TextBuf tbuf;
-static struct { float x, y, w, h; Action a; int arg; } hit[48];
+static struct { float x, y, w, h; Action a; int arg; } hit[96];
 static int nhit;
 
 static float text_w(const char *s, float sc) {
@@ -112,7 +152,7 @@ static void text(float x, float y, float sc, u32 col, const char *s) {
 static void ctext(float cx, float y, float sc, u32 col, const char *s) { text(cx - text_w(s, sc)/2, y, sc, col, s); }
 static void rect(float x, float y, float w, float h, u32 c) { C2D_DrawRectSolid(x, y, 0.4f, w, h, c); }
 static void zone(float x, float y, float w, float h, Action a, int arg) {
-    if (nhit < 48) { hit[nhit].x=x; hit[nhit].y=y; hit[nhit].w=w; hit[nhit].h=h; hit[nhit].a=a; hit[nhit].arg=arg; nhit++; }
+    if (nhit < 96) { hit[nhit].x=x; hit[nhit].y=y; hit[nhit].w=w; hit[nhit].h=h; hit[nhit].a=a; hit[nhit].arg=arg; nhit++; }
 }
 static void button(float x, float y, float w, float h, const char *label, u32 bg, Action a, int arg) {
     rect(x, y, w, h, bg);
@@ -195,6 +235,81 @@ static void draw_graph(void) {
     text(300, 223, 0.4f, C_YELL, "line: ao5");
 }
 
+static const char *set_name(int id) { return id < PLL_COUNT ? "PLL" : "OLL"; }
+/* top face plus the upper sticker row of each side, seen from above (yellow top, green front) */
+static void draw_case(int id, float x, float y, float cell) {
+    char setup[200]; uint8_t net[6][49];
+    case_setup(id, setup); cube_net(3, setup, net);
+    const u32 col[6] = {RGB(255,220,30), RGB(255,140,20), RGB(40,180,70), RGB(255,255,255), RGB(220,40,40), RGB(40,90,230)};
+    float side = cell*0.4f, ox = x + side + 2, oy = y + side + 2;
+#define CLR(v) (id >= PLL_COUNT ? ((v) == 0 ? col[0] : RGB(80,84,96)) : col[v])
+    for (int i = 0; i < 9; i++) rect(ox + (i%3)*cell, oy + (i/3)*cell, cell-1.5f, cell-1.5f, CLR(net[0][i]));
+    for (int i = 0; i < 3; i++) {
+        rect(ox + i*cell, y, cell-1.5f, side, CLR(net[5][2-i]));
+        rect(ox + i*cell, oy + 3*cell + 0.5f, cell-1.5f, side, CLR(net[2][i]));
+        rect(x, oy + i*cell, side, cell-1.5f, CLR(net[4][i]));
+        rect(ox + 3*cell + 0.5f, oy + i*cell, side, cell-1.5f, CLR(net[1][2-i]));
+    }
+#undef CLR
+}
+static void case_line(int id, char *b, int len) {
+    char m[16], best[16];
+    if (!tr[id].count) { snprintf(b, len, "not practised yet"); return; }
+    ftime((int)(tr[id].sum / tr[id].count), m); ftime(tr[id].best, best);
+    snprintf(b, len, "%dx   mean %s   best %s", tr[id].count, m, best);
+}
+static void draw_top_train(void) {
+    char b[96], t[16];
+    if (picking) {
+        int id = shown_case;
+        snprintf(b, sizeof b, "%s %s", set_name(id), case_name(id)); ctext(200, 4, 0.7f, C_TEXT, b);
+        draw_case(id, 148, 30, 27);
+        float sc = 0.55f;
+        while (sc > 0.3f && wrap(case_alg(id), 0, sc, 380, false) > 2) sc -= 0.02f;
+        wrap(case_alg(id), 172, sc, 380, true);
+        case_line(id, b, sizeof b); ctext(200, 214, 0.45f, C_DIM, b);
+        return;
+    }
+    ctext(200, 3, 0.45f, C_DIM, "Trainer  -  hold yellow on top, green in front");
+    if (!selected_count()) ctext(200, 50, 0.6f, C_TEXT, "Choose some cases first");
+    else draw_scramble(22, 108);
+    u32 col = C_TEXT;
+    if (ts == T_HOLD) col = (svcGetSystemTick()-t_hold)/CPU_TICKS_PER_MSEC >= db.set.hold_ms ? C_GREEN : C_RED;
+    ftime(ts == T_HOLD || last_case < 0 ? 0 : last_ms, t);
+    ctext(200, 134, 2.2f, col, t);
+    if (last_case >= 0) { snprintf(b, sizeof b, "that was %s %s", set_name(last_case), case_name(last_case)); ctext(200, 212, 0.6f, C_TEXT, b); }
+}
+static void draw_bottom_train(void) {
+    char b[96];
+    if (picking) {
+        button(4, 27, 54, 22, "PLL", pick_set == 0 ? C_HI : C_PANEL, A_SET, 0);
+        button(61, 27, 54, 22, "OLL", pick_set == 1 ? C_HI : C_PANEL, A_SET, 1);
+        button(122, 27, 42, 22, "All", C_PANEL, A_ALL, 0);
+        button(167, 27, 46, 22, "None", C_PANEL, A_NONE_SEL, 0);
+        snprintf(b, sizeof b, "Practise (%d)", selected_count());
+        button(220, 27, 96, 22, b, C_GREEN & 0xFFA0A0A0, A_PRACTICE, 0);
+        int first = pick_set ? PLL_COUNT : 0, n = pick_set ? OLL_COUNT : PLL_COUNT;
+        int cols = pick_set ? 10 : 7; float w = 320.0f/cols, h = pick_set ? 29 : 42;
+        for (int i = 0; i < n; i++)
+            button((i%cols)*w + 1, 54 + (i/cols)*h, w-2, h-2, case_name(first+i), tr[first+i].sel ? C_HI : C_PANEL, A_CASE, first+i);
+        if (!pick_set) ctext(160, 196, 0.42f, C_DIM, "Tap a case to add or remove it");
+        return;
+    }
+    if (last_case >= 0) {
+        draw_case(last_case, 8, 40, 24);
+        snprintf(b, sizeof b, "%s %s", set_name(last_case), case_name(last_case)); text(110, 34, 0.7f, C_TEXT, b);
+        C2D_ViewTranslate(14, 0);
+        float sc = 0.48f;
+        while (sc > 0.3f && wrap(case_alg(last_case), 0, sc, 190, false)*30*sc > 70) sc -= 0.02f;
+        wrap(case_alg(last_case), 62, sc, 190, true);
+        C2D_ViewTranslate(-14, 0);
+        case_line(last_case, b, sizeof b); ctext(160, 140, 0.42f, C_DIM, b);
+    } else ctext(160, 85, 0.55f, C_DIM, "Hold here, A, or L+R to start");
+    button(4, 164, 154, 32, "Choose cases", C_HI, A_PICK, 0);
+    button(162, 164, 154, 32, "Undo last  (B)", C_PANEL, A_UNDO, 0);
+    button(60, 202, 200, 22, "Skip case  (SELECT)", C_PANEL, A_SKIP, 0);
+}
+
 static void draw_top(void) {
     char b[64], t[16];
     Session *s = cur();
@@ -217,6 +332,7 @@ static void draw_top(void) {
         return;
     }
     if (tab == TAB_STATS) { draw_graph(); return; }
+    if (tab == TAB_TRAIN) { draw_top_train(); return; }
     if (!strcmp(s->name, EVENT_NAMES[s->ev])) snprintf(b, sizeof b, "%s", s->name);
     else snprintf(b, sizeof b, "%s  -  %s", s->name, EVENT_NAMES[s->ev]);
     ctext(200, 3, 0.45f, C_DIM, b);
@@ -239,8 +355,8 @@ static void draw_top(void) {
 }
 
 static void draw_tabs(void) {
-    static const char *const N[TAB_COUNT] = {"Timer","Times","Stats","Sessions","Settings"};
-    for (int i = 0; i < TAB_COUNT; i++) button(i*64, 0, 63, 24, N[i], i == tab ? C_HI : C_PANEL, A_TAB, i);
+    static const char *const N[TAB_COUNT] = {"Timer","Train","Times","Stats","Sessions","Setup"};
+    for (int i = 0; i < TAB_COUNT; i++) button(i*53.4f, 0, 52, 24, N[i], i == tab ? C_HI : C_PANEL, A_TAB, i);
 }
 static void draw_bottom(void) {
     char b[96], t[16], u[16];
@@ -266,7 +382,8 @@ static void draw_bottom(void) {
         return;
     }
     draw_tabs();
-    if (tab == TAB_TIMER) {
+    if (tab == TAB_TRAIN) draw_bottom_train();
+    else if (tab == TAB_TIMER) {
         text(6, 30, 0.45f, C_DIM, "now"); text(58, 30, 0.45f, C_DIM, ""); text(96, 30, 0.45f, C_DIM, "best");
         for (int i = 0; i < 4; i++) {
             ftime(c_cur[i], t); ftime(c_best[i], u);
@@ -428,6 +545,17 @@ static void do_action(Action a, int arg) {
         else if (ask == ASK_DELSES) { data_delete_session(&db, db.set.current); detail = -1; times_top = 0; new_scramble(); changed(); }
         ask = ASK_NONE; break;
     case A_NO: ask = ASK_NONE; break;
+    case A_SET: pick_set = arg; shown_case = arg ? PLL_COUNT : 0; break;
+    case A_ALL: case A_NONE_SEL:
+        for (int i = pick_set ? PLL_COUNT : 0; i < (pick_set ? CASE_COUNT : PLL_COUNT); i++) tr[i].sel = a == A_ALL;
+        save_trainer(); break;
+    case A_CASE: tr[arg].sel = !tr[arg].sel; shown_case = arg; save_trainer(); break;
+    case A_PRACTICE: if (selected_count()) { picking = false; last_case = undo_case = -1; new_scramble(); } else say("Choose at least one case"); break;
+    case A_PICK: picking = true; break;
+    case A_UNDO:
+        if (undo_case >= 0) { undo_stat.sel = tr[undo_case].sel; tr[undo_case] = undo_stat; undo_case = last_case = -1; save_trainer(); say("Last attempt removed"); }
+        break;
+    case A_SKIP: new_scramble(); break;
     default: break;
     }
 }
@@ -435,7 +563,7 @@ static void do_action(Action a, int arg) {
 /* ---------- timer and input ---------- */
 static bool start_held(u32 held) { return (held & (KEY_A|KEY_TOUCH)) || ((held & KEY_L) && (held & KEY_R)); }
 static void begin_start(u64 now) {
-    from_inspect = db.set.inspection;
+    from_inspect = db.set.inspection && !training();
     if (from_inspect) ts = T_ARM_INSPECT;
     else { ts = T_HOLD; t_hold = now; }
 }
@@ -454,9 +582,18 @@ static void update(void) {
                 int el = (int)((t_start - t_insp) / CPU_TICKS_PER_MSEC);
                 p = el > 17000 ? PEN_DNF : el > 15000 ? PEN_PLUS2 : PEN_OK;
             }
+            ts = T_STOPPED;
+            if (training()) {
+                CaseStat *c = &tr[train_case];
+                undo_case = last_case = train_case; undo_stat = *c; last_ms = run_ms;
+                if (!c->count || run_ms < c->best) c->best = run_ms;
+                c->count++; c->sum += run_ms;
+                new_scramble(); save_trainer();
+                return;
+            }
             if (!data_add_solve(cur(), run_ms, p, (int64_t)(osGetTime()/1000) - 2208988800LL, scramble))
                 say("Out of memory: time not stored");
-            ts = T_STOPPED; times_top = 0; new_scramble(); changed();
+            times_top = 0; new_scramble(); changed();
         }
         return;
     case T_STOPPED:                      /* wait until everything is released */
@@ -492,7 +629,7 @@ static void update(void) {
                 return;
             }
         /* touching the panel between the tabs and the buttons starts the timer */
-        if (nhit && ask == ASK_NONE && event_pick < 0 && tab == TAB_TIMER && !need_scramble
+        if (nhit && ask == ASK_NONE && event_pick < 0 && (tab == TAB_TIMER || training()) && !need_scramble
             && tp.py >= 26 && tp.py < 162) begin_start(now);
         return;
     }
@@ -500,7 +637,11 @@ static void update(void) {
     if (event_pick >= 0) { if (down & KEY_B) event_pick = -1; return; }
     if (down & KEY_DRIGHT) { tab = (tab+1) % TAB_COUNT; detail = -1; }
     if (down & KEY_DLEFT)  { tab = (tab+TAB_COUNT-1) % TAB_COUNT; detail = -1; }
-    if (tab == TAB_TIMES) {
+    if (training()) {
+        if (down & KEY_B) do_action(A_UNDO, 0);
+        if (down & KEY_SELECT) do_action(A_SKIP, 0);
+        if (!need_scramble && (down & (KEY_A|KEY_L|KEY_R)) && start_held(held)) begin_start(now);
+    } else if (tab == TAB_TIMES) {
         if (rep & KEY_DDOWN) times_top++;
         if (rep & KEY_DUP) times_top--;
         if (down & KEY_B) detail = -1;
@@ -543,6 +684,8 @@ int main(void) {
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     w_seed = (u32)(svcGetSystemTick() ^ osGetTime());
+    srand(w_seed);
+    load_trainer();
     LightEvent_Init(&w_go, RESET_ONESHOT);
     Thread th = threadCreate(worker, NULL, 32*1024, prio+1, -2, false);
 

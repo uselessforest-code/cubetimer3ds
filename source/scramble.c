@@ -372,3 +372,139 @@ void cube_net(int n, const char *s, uint8_t net[6][49]) {
         for (int i = 0; i < cnt; i++) if (!memcmp(p, st[i].p, sizeof p)) { net[f][r*n+c] = st[i].col; break; }
     }
 }
+
+/* ---------- last-layer trainer ---------- */
+static const char *const PLL_NAMES[PLL_COUNT] = {"Aa","Ab","E","F","Ga","Gb","Gc","Gd","H","Ja","Jb",
+    "Na","Nb","Ra","Rb","T","Ua","Ub","V","Y","Z"};
+static const char *const ALGS[CASE_COUNT] = {
+    "x R' U R' D2 R U' R' D2 R2 x'", "x R2 D2 R U R' D2 R U' R x'",
+    "x' R U' R' D R U R' D' R U R' D R U' R' D' x", "R' U' F' R U R' U' R' F R2 U' R' U' R U R' U R",
+    "R2 U R' U R' U' R U' R2 U' D R' U R D'", "R' U' R U D' R2 U R' U R U' R U' R2 D",
+    "R2 U' R U' R U R' U R2 U D' R U' R' D", "R U R' U' D R2 U' R U' R' U R' U R2 D'",
+    "M2 U M2 U2 M2 U M2", "x R2 F R F' R U2 r' U r U2 x'", "R U R' F' R U R' U' R' F R2 U' R'",
+    "R U R' U R U R' F' R U R' U' R' F R2 U' R' U2 R U' R'", "R' U R U' R' F' U' F R U R' F R' F' R U' R",
+    "R U' R' U' R U R D R' U' R D' R' U2 R'", "R' U2 R U2 R' F R U R' U' R' F' R2",
+    "R U R' U' R' F R2 U' R' U' R U R' F'", "M2 U M U2 M' U M2", "M2 U' M U2 M' U' M2",
+    "R' U R' U' y R' F' R2 U' R' U R' F R F", "F R U' R' U' R U R' F' R U R' U' R' F R F'",
+    "M' U M2 U M2 U M' U2 M2",
+    /* OLL 1..57 */
+    "R U2 R2 F R F' U2 R' F R F'", "F R U R' U' F' f R U R' U' f'", "f R U R' U' f' U' F R U R' U' F'",
+    "f R U R' U' f' U F R U R' U' F'", "r' U2 R U R' U r", "r U2 R' U' R U' r'", "r U R' U R U2 r'",
+    "r' U' R U' R' U2 r", "R U R' U' R' F R2 U R' U' F'", "R U R' U R' F R F' R U2 R'",
+    "r U R' U R' F R F' R U2 r'", "F R U R' U' F' U F R U R' U' F'", "F U R U' R2 F' R U R U' R'",
+    "R' F R U R' F' R F U' F'", "r' U' r R' U' R U r' U r", "r U r' R U R' U' r U' r'",
+    "R U R' U R' F R F' U2 R' F R F'", "r U R' U R U2 r2 U' R U' R' U2 r", "r' R U R U R' U' r R2 F R F'",
+    "r U R' U' M2 U R U' R' U' M'", "R U2 R' U' R U R' U' R U' R'", "R U2 R2 U' R2 U' R2 U2 R",
+    "R2 D' R U2 R' D R U2 R", "r U R' U' r' F R F'", "F' r U R' U' r' F R", "R U2 R' U' R U' R'",
+    "R U R' U R U2 R'", "r U R' U' r' R U R U' R'", "R U R' U' R U' R' F' U' F R U R'",
+    "F R' F R2 U' R' U' R U R' F2", "R' U' F U R U' R' F' R", "L U F' U' L' U L F L'",
+    "R U R' U' R' F R F'", "R U R2 U' R' F R U R U' F'", "R U2 R2 F R F' R U2 R'",
+    "L' U' L U' L' U L U L F' L' F", "F R U' R' U' R U R' F'", "R U R' U R U' R' U' R' F R F'",
+    "L F' L' U' L U F U' L'", "R' F R U R' U' F' U R", "R U R' U R U2 R' F R U R' U' F'",
+    "R' U' R U' R' U2 R F R U R' U' F'", "F' U' L' U L F", "F U R U' R' F'", "F R U R' U' F'",
+    "R' U' R' F R F' U R", "F' L' U' L U L' U' L U F", "F R U R' U' R U R' U' F'",
+    "r U' r2 U r2 U r2 U' r", "r' U r2 U' r2 U' r2 U r'", "F U R U' R' U R U' R' F'",
+    "R U R' U R U' B U' B' R'", "r' U' R U' R' U R U' R' U2 r", "r U R' U R U' R' U R U2 r'",
+    "R U2 R2 U' R U' R' U2 F R F'", "r U r' U R U' R' U R U' R' r U' r'", "R U R' U' M' U R U' r'"};
+
+const char *case_alg(int id) { return ALGS[id]; }
+const char *case_name(int id) {
+    static char names[CASE_COUNT][8];
+    if (!names[id][0]) {
+        if (id < PLL_COUNT) snprintf(names[id], 8, "%s", PLL_NAMES[id]);
+        else snprintf(names[id], 8, "%d", id - PLL_COUNT + 1);
+    }
+    return names[id];
+}
+
+/* Rewrite an algorithm (wide, slice, rotation moves) as plain face turns. Returns the count. */
+static int to_face_moves(const char *s, int *out) {
+    int at[6] = {0,1,2,3,4,5};              /* absolute face now sitting at U R F D L B */
+    int n = 0;
+    while (*s) {
+        if (*s == ' ') { s++; continue; }
+        char m = *s++; int turns = 1;
+        if (*s == '2') { turns = 2; s++; }
+        if (*s == '\'') { turns = 4 - turns; s++; }
+        /* each token = face quarter turns (face, amount) followed by a rotation */
+        int f1 = -1, a1 = 0, f2 = -1, a2 = 0, axis = -1, ra = 0;
+        const char *fp = strchr("URFDLB", m);
+        if (fp) { f1 = fp - "URFDLB"; a1 = 1; }
+        else switch (m) {
+            case 'r': f1 = 4; a1 = 1; axis = 0; ra = 1; break;
+            case 'l': f1 = 1; a1 = 1; axis = 0; ra = 3; break;
+            case 'f': f1 = 5; a1 = 1; axis = 2; ra = 1; break;
+            case 'M': f1 = 1; a1 = 1; f2 = 4; a2 = 3; axis = 0; ra = 3; break;
+            case 'x': axis = 0; ra = 1; break;
+            case 'y': axis = 1; ra = 1; break;
+            case 'z': axis = 2; ra = 1; break;
+        }
+        for (int t = 0; t < turns; t++) {
+            int fs[2] = {f1, f2}, as[2] = {a1, a2};
+            for (int k = 0; k < 2; k++) if (fs[k] >= 0) {
+                int face = at[fs[k]];
+                if (n && out[n-1]/3 == face) {          /* merge with previous turn */
+                    int q = (out[n-1]%3 + 1 + as[k]) % 4;
+                    if (q) out[n-1] = face*3 + q-1; else n--;
+                } else out[n++] = face*3 + as[k]-1;
+            }
+            for (int k = 0; k < ra; k++) {
+                static const int CYC[3][4] = {{0,2,3,5},{2,1,5,4},{0,4,3,1}};
+                const int *c = CYC[axis]; int first = at[c[0]];
+                at[c[0]] = at[c[1]]; at[c[1]] = at[c[2]]; at[c[2]] = at[c[3]]; at[c[3]] = first;
+            }
+        }
+    }
+    return n;
+}
+void case_setup(int id, char *out) {
+    int m[64], n = to_face_moves(ALGS[id], m);
+    out[0] = 0;
+    emit_inverse(out, m, n);
+}
+static void case_cube(int id, Cube *c) {
+    int m[64], n = to_face_moves(ALGS[id], m);
+    *c = SOLVED;
+    for (int i = n-1; i >= 0; i--) mul(c, &MOVES[m[i]/3*3 + 2 - m[i]%3], c);
+}
+/* a random cube state belonging to the case */
+static void case_state(int id, Cube *t) {
+    Cube c; case_cube(id, &c);
+    *t = SOLVED;
+    int a = rnd(4), b = rnd(4);
+    if (a) mul(t, &MOVES[a-1], t);
+    mul(t, &c, t);
+    if (b) mul(t, &MOVES[b-1], t);
+    if (id >= PLL_COUNT) {                  /* OLL: any last-layer permutation */
+        for (int i = 3; i > 0; i--) { int j = rnd(i+1); uint8_t x=t->cp[i]; t->cp[i]=t->cp[j]; t->cp[j]=x; }
+        for (int i = 3; i > 0; i--) { int j = rnd(i+1); uint8_t x=t->ep[i]; t->ep[i]=t->ep[j]; t->ep[j]=x; }
+        if (parity(t->cp,8) != parity(t->ep,12)) { uint8_t x=t->ep[0]; t->ep[0]=t->ep[1]; t->ep[1]=x; }
+    }
+}
+static void scramble_for_state(const Cube *target, char *out) {
+    /* random prefix, then solve what is left, so the same case never looks alike */
+    int pre[3], full[64], n = 0, last = -1;
+    Cube rest = SOLVED;
+    for (int i = 0; i < 3; i++) {
+        int f; do f = rnd(6); while (last >= 0 && f % 3 == last % 3);
+        last = f; pre[i] = f*3 + rnd(3);
+    }
+    for (int i = 2; i >= 0; i--) mul(&rest, &MOVES[pre[i]/3*3 + 2 - pre[i]%3], &rest);
+    mul(&rest, target, &rest);
+    solve3(&rest);
+    for (int i = 0; i < 3; i++) full[n++] = pre[i];
+    for (int i = sol_len-1; i >= 0; i--) {
+        int m = sol[i]/3*3 + 2 - sol[i]%3;
+        if (n && full[n-1]/3 == m/3) {
+            int q = (full[n-1]%3 + m%3 + 2) % 4;
+            if (q) full[n-1] = m/3*3 + q-1; else n--;
+        } else full[n++] = m;
+    }
+    out[0] = 0;
+    for (int i = 0; i < n; i++) add(out, "%c%s ", "URFDLB"[full[i]/3], SUF[full[i]%3]);
+    size_t len = strlen(out); if (len) out[len-1] = 0;
+}
+void trainer_scramble(int id, char *out) {
+    Cube t; case_state(id, &t);
+    scramble_for_state(&t, out);
+}

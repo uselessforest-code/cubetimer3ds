@@ -282,7 +282,7 @@ static void draw_bottom(void) {
         button(110, 164, 100, 32, "DNF  (Y)", pen == PEN_DNF ? C_RED : C_PANEL, A_DNF, s->n-1);
         button(216, 164, 100, 32, "Delete  (B)", C_PANEL, A_DEL, s->n-1);
         button(60, 202, 200, 22, "New scramble  (SELECT)", C_PANEL, A_SCRAMBLE, 0);
-        ctext(160, 226, 0.38f, C_DIM, "Hold A or L+R to time. START quits.");
+        ctext(160, 226, 0.38f, C_DIM, "Hold A, L+R or touch above. START quits.");
     } else if (tab == TAB_TIMES && detail >= 0 && detail < s->n) {
         Solve *v = &s->s[detail];
         ftime(solve_value(v), t);
@@ -433,7 +433,12 @@ static void do_action(Action a, int arg) {
 }
 
 /* ---------- timer and input ---------- */
-static bool start_held(u32 held) { return (held & KEY_A) || ((held & KEY_L) && (held & KEY_R)); }
+static bool start_held(u32 held) { return (held & (KEY_A|KEY_TOUCH)) || ((held & KEY_L) && (held & KEY_R)); }
+static void begin_start(u64 now) {
+    from_inspect = db.set.inspection;
+    if (from_inspect) ts = T_ARM_INSPECT;
+    else { ts = T_HOLD; t_hold = now; }
+}
 
 static void update(void) {
     hidScanInput();
@@ -484,8 +489,11 @@ static void update(void) {
             if (tp.px >= hit[i].x && tp.px < hit[i].x+hit[i].w && tp.py >= hit[i].y && tp.py < hit[i].y+hit[i].h) {
                 do_action(hit[i].a, hit[i].arg);
                 nhit = 0;               /* the screen changes; wait for a redraw */
-                break;
+                return;
             }
+        /* touching the panel between the tabs and the buttons starts the timer */
+        if (nhit && ask == ASK_NONE && event_pick < 0 && tab == TAB_TIMER && !need_scramble
+            && tp.py >= 26 && tp.py < 162) begin_start(now);
         return;
     }
     if (ask != ASK_NONE) return;
@@ -506,9 +514,7 @@ static void update(void) {
         if (down & KEY_B) do_action(A_DEL, last);
         if (down & KEY_SELECT) new_scramble();
         if (ask == ASK_NONE && !need_scramble && (down & (KEY_A|KEY_L|KEY_R)) && start_held(held)) {
-            from_inspect = db.set.inspection;
-            if (from_inspect) ts = T_ARM_INSPECT;
-            else { ts = T_HOLD; t_hold = now; }
+            begin_start(now);
         }
     }
 }

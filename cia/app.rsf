@@ -41,6 +41,8 @@ AccessControlInfo:
   CanAccessCore2: false
   MemoryType: Application
   HandleTableSize: 512
+  MemoryMapping:
+    - 1f000000-1f5fffff:r
   SystemCallAccess:
     ControlMemory: 1
     QueryMemory: 2

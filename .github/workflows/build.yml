@@ -7,7 +7,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: make
+      - name: Build the CIA packaging tools
+        run: |
+          apt-get update && apt-get install -y build-essential cmake git
+          git clone --depth 1 -b makerom-v0.19.0 https://github.com/3DSGuy/Project_CTR /tmp/ctr
+          make -C /tmp/ctr/makerom deps
+          make -C /tmp/ctr/makerom
+          git clone --depth 1 -b 1.2.3 https://github.com/carstene1ns/3ds-bannertool /tmp/bt
+          cmake -S /tmp/bt -B /tmp/bt/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/bt/build
+      - name: Package the CIA
+        run: |
+          BT=$(find /tmp/bt/build -type f -name bannertool -executable | head -n1)
+          $BT makebanner -i cia/banner.png -a cia/silent.wav -o banner.bnr
+          $BT makesmdh -s "Cube Timer" -l "Rubik's cube timer" -p "Rudi" -i cia/icon.png -o icon.icn
+          /tmp/ctr/makerom/bin/makerom -f cia -o cubetimer.cia -target t -exefslogo -elf cubetimer.elf -icon icon.icn -banner banner.bnr -rsf cia/app.rsf
       - uses: actions/upload-artifact@v4
         with:
           name: cubetimer
-          path: cubetimer.3dsx
+          path: |
+            cubetimer.3dsx
+            cubetimer.cia

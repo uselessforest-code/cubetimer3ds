@@ -1,10 +1,6 @@
 # Cube Timer for 3DS
 
 ## Build it
-**On GitHub (nothing to install):** put these files in a repository, including `.github/workflows/build.yml`.
-(The web uploader can skip hidden folders; if so, use "Add file > Create new file" with that path.)
-Open the **Actions** tab, pick the latest run and download `cubetimer`.
-
 **On your computer:** install devkitPro's `3ds-dev` package, then run `make`.
 
 Copy `cubetimer.3dsx` into the `/3ds/` folder on the SD card and open it from the Homebrew Launcher.

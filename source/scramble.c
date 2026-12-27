@@ -4,7 +4,8 @@
 #include <string.h>
 
 const char *const EVENT_NAMES[EV_COUNT] = {"3x3","2x2","4x4","5x5","6x6","7x7","3x3 OH","3x3 BLD",
-    "4x4 BLD","5x5 BLD","Pyraminx","Skewb","Square-1","Megaminx","Clock"};
+    "4x4 BLD","5x5 BLD","Pyraminx","Skewb","Square-1","Megaminx","Clock",
+    "2-gen RU","2-gen LU","Cross","F2L","LS + LL","OLL + PLL","PLL only"};
 
 static uint32_t rs = 2463534242u;
 static int rnd(int n) {                      /* unbiased xorshift32 */
@@ -292,15 +293,28 @@ static void scr_clock(char *out) {
 }
 
 int event_cube_size(CubeEvent e) {
-    switch (e) { case EV_222: return 2; case EV_333: case EV_OH: case EV_3BLD: return 3;
+    switch (e) { case EV_222: return 2; case EV_333: case EV_OH: case EV_3BLD:
+        case EV_RU: case EV_LU: case EV_CROSS: case EV_F2L: case EV_LSLL: case EV_LL: case EV_PLL: return 3;
         case EV_444: case EV_4BLD: return 4; case EV_555: case EV_5BLD: return 5;
         case EV_666: return 6; case EV_777: return 7; default: return 0; }
 }
 
+int event_yellow_top(CubeEvent e) { return e == EV_F2L || e == EV_LSLL || e == EV_LL || e == EV_PLL; }
+
+/* <R,U> or <L,U>: the two faces alternate, so no turns ever cancel */
+static void scr_2gen(char *out, char side) {
+    int u = rnd(2);
+    for (int i = 0; i < 25; i++, u ^= 1) add(out, "%c%s ", u ? 'U' : side, SUF[rnd(3)]);
+}
+static void scr_drill(CubeEvent ev, char *out);
+
 void scramble_generate(CubeEvent ev, char *out) {
     out[0] = 0;
     switch (ev) {
-        case EV_333: case EV_OH: scr333(out); break;
+        case EV_333: case EV_OH: case EV_CROSS: scr333(out); break;
+        case EV_RU: scr_2gen(out, 'R'); break;
+        case EV_LU: scr_2gen(out, 'L'); break;
+        case EV_F2L: case EV_LSLL: case EV_LL: case EV_PLL: scr_drill(ev, out); break;
         case EV_222: scr222(out); break;
         case EV_444: scr_big(out, 4, 44); break;
         case EV_555: scr_big(out, 5, 60); break;
@@ -507,4 +521,41 @@ static void scramble_for_state(const Cube *target, char *out) {
 void trainer_scramble(int id, char *out) {
     Cube t; case_state(id, &t);
     scramble_for_state(&t, out);
+}
+
+/* ---------- CFOP drills: random state with the earlier steps already solved ---------- */
+static void shuffle_at(uint8_t *p, const int *pos, int n) {
+    for (int i = n-1; i > 0; i--) { int j = rnd(i+1); uint8_t t = p[pos[i]]; p[pos[i]] = p[pos[j]]; p[pos[j]] = t; }
+}
+static void scr_drill(CubeEvent ev, char *out) {
+    /* positions still unsolved; cross is on D, the last slot is front-right */
+    static const int C_ALL[8] = {0,1,2,3,4,5,6,7}, E_F2L[8] = {0,1,2,3,8,9,10,11};
+    static const int C_LS[5] = {0,1,2,3,4}, E_LS[5] = {0,1,2,3,8};
+    static const int LL[4] = {0,1,2,3};
+    const int *cp = C_ALL, *ep = E_F2L; int nc = 8, ne = 8;
+    if (ev == EV_LSLL) { cp = C_LS; ep = E_LS; nc = ne = 5; }
+    else if (ev == EV_LL || ev == EV_PLL) { cp = ep = LL; nc = ne = 4; }
+    Cube c;
+    int done;
+    do {
+        c = SOLVED;
+        shuffle_at(c.cp, cp, nc);
+        shuffle_at(c.ep, ep, ne);
+        if (parity(c.cp,8) != parity(c.ep,12)) { uint8_t t = c.ep[ep[0]]; c.ep[ep[0]] = c.ep[ep[1]]; c.ep[ep[1]] = t; }
+        if (ev != EV_PLL) {
+            int s = 0;
+            for (int i = 0; i < nc-1; i++) { c.co[cp[i]] = rnd(3); s += c.co[cp[i]]; }
+            c.co[cp[nc-1]] = (3 - s%3) % 3;
+            s = 0;
+            for (int i = 0; i < ne-1; i++) { c.eo[ep[i]] = rnd(2); s += c.eo[ep[i]]; }
+            c.eo[ep[ne-1]] = s & 1;
+        }
+        /* reject states that are solved, or only a U turn from it */
+        done = 0;
+        for (int a = 0; a < 4; a++) {
+            Cube t = c; if (a) mul(&c, &MOVES[a-1], &t);
+            if (!memcmp(&t, &SOLVED, sizeof t)) done = 1;
+        }
+    } while (done);
+    scramble_for_state(&c, out);
 }

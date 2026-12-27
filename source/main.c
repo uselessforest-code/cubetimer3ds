@@ -25,7 +25,7 @@ typedef enum { T_IDLE, T_ARM_INSPECT, T_INSPECT, T_HOLD, T_RUN, T_STOPPED } TSta
 typedef enum { A_NONE, A_TAB, A_PLUS2, A_DNF, A_DEL, A_SCRAMBLE, A_ROW, A_BACK, A_UP, A_DOWN,
     A_SES, A_NEW, A_RENAME, A_EVENT, A_DELSES, A_CLEAR, A_EXPORT, A_INSP, A_HIDE, A_HOLDM, A_HOLDP,
     A_YES, A_NO,
-    A_SET, A_ALL, A_NONE_SEL, A_CASE, A_PRACTICE, A_PICK, A_UNDO, A_SKIP } Action;
+    A_SET, A_ALL, A_NONE_SEL, A_CASE, A_PRACTICE, A_PICK, A_UNDO, A_SKIP, A_SUBSETS, A_EVBACK } Action;
 typedef enum { ASK_NONE, ASK_DELSOLVE, ASK_DELSES, ASK_CLEAR } Ask;
 
 static Data db;
@@ -39,6 +39,7 @@ static int run_ms;
 static char scramble[SCRAMBLE_LEN], toast[80];
 static u64 toast_until;
 static bool need_scramble = true;
+static bool subsets;                   /* event chooser is on the 3x3 subsets page */
 
 /* ---------- trainer state ---------- */
 #define TRAIN_PATH DIR_PATH "/trainer.txt"
@@ -195,7 +196,11 @@ static void draw_net(float x, float y, float w) {
     if (!n || need_scramble) return;
     static uint8_t net[6][49]; static char last[SCRAMBLE_LEN]; static int lastn;
     if (lastn != n || strcmp(last, scramble)) { cube_net(n, scramble, net); strcpy(last, scramble); lastn = n; }
-    const u32 col[6] = {RGB(255,255,255), RGB(220,40,40), RGB(40,180,70), RGB(255,220,30), RGB(255,140,20), RGB(40,90,230)};
+    u32 col[6] = {RGB(255,255,255), RGB(220,40,40), RGB(40,180,70), RGB(255,220,30), RGB(255,140,20), RGB(40,90,230)};
+    if (event_yellow_top(cur()->ev)) {             /* turn the cube over, green still in front */
+        u32 t = col[0]; col[0] = col[3]; col[3] = t;
+        t = col[1]; col[1] = col[4]; col[4] = t;
+    }
     static const int at[6][2] = {{1,0},{2,1},{1,1},{1,2},{0,1},{3,1}};
     float fs = w/4, cell = (fs-2)/n;
     for (int f = 0; f < 6; f++) for (int r = 0; r < n; r++) for (int c = 0; c < n; c++)
@@ -335,6 +340,7 @@ static void draw_top(void) {
     if (tab == TAB_TRAIN) { draw_top_train(); return; }
     if (!strcmp(s->name, EVENT_NAMES[s->ev])) snprintf(b, sizeof b, "%s", s->name);
     else snprintf(b, sizeof b, "%s  -  %s", s->name, EVENT_NAMES[s->ev]);
+    if (event_yellow_top(s->ev)) snprintf(b, sizeof b, "%s  -  hold yellow on top, green in front", EVENT_NAMES[s->ev]);
     ctext(200, 3, 0.45f, C_DIM, b);
     draw_scramble(22, 108);
     u32 col = C_TEXT;
@@ -375,9 +381,23 @@ static void draw_bottom(void) {
         return;
     }
     if (event_pick >= 0) {
-        ctext(160, 4, 0.55f, C_TEXT, "Choose an event");
-        for (int i = 0; i < EV_COUNT; i++)
-            button(5 + (i%3)*105, 26 + (i/3)*35, 100, 31, EVENT_NAMES[i], C_PANEL, A_EVENT, i);
+        ctext(160, 4, 0.55f, C_TEXT, subsets ? "3x3 subsets and drills" : "Choose an event");
+        if (subsets) {
+            static const char *const HINT[EV_COUNT - EV_RU] = {"R and U only", "L and U only",
+                "full scramble", "cross done", "last pair + LL", "F2L done", "OLL done"};
+            for (int i = EV_RU; i < EV_COUNT; i++) {
+                int k = i - EV_RU; float x = 5 + (k%2)*158, y = 28 + (k/2)*45;
+                rect(x, y, 152, 40, C_PANEL);
+                ctext(x+76, y+3, 0.55f, C_TEXT, EVENT_NAMES[i]);
+                ctext(x+76, y+22, 0.4f, C_DIM, HINT[k]);
+                zone(x, y, 152, 40, A_EVENT, i);
+            }
+            button(5, 211, 100, 27, "Back", C_HI, A_EVBACK, 0);
+        } else {
+            for (int i = 0; i < EV_RU; i++)
+                button(5 + (i%3)*105, 26 + (i/3)*35, 100, 31, EVENT_NAMES[i], C_PANEL, A_EVENT, i);
+            button(5, 211, 205, 27, "3x3 subsets  >", C_HI, A_SUBSETS, 0);
+        }
         button(215, 211, 100, 27, "Cancel", C_RED, A_BACK, 0);
         return;
     }
@@ -509,11 +529,11 @@ static void do_action(Action a, int arg) {
     case A_UP: if (tab == TAB_TIMES) times_top -= 7; else ses_top -= 4; break;
     case A_DOWN: if (tab == TAB_TIMES) times_top += 7; else ses_top += 4; break;
     case A_SES: if (arg != db.set.current) switch_session(arg); break;
-    case A_NEW: if (db.count < MAX_SESSIONS) event_pick = 0; else say("Session limit reached"); break;
+    case A_NEW: subsets = false; if (db.count < MAX_SESSIONS) event_pick = 0; else say("Session limit reached"); break;
     case A_EVENT:
         if (arg < 0) {                         /* "Change event" button */
             if (s->n) say("Make a new session: this one has times");
-            else event_pick = 1;
+            else { event_pick = 1; subsets = false; }
         } else if (event_pick == 0) {
             char name[NAME_LEN];
             event_pick = -1;
@@ -521,6 +541,8 @@ static void do_action(Action a, int arg) {
                 switch_session(db.count-1);
         } else { s->ev = (CubeEvent)arg; event_pick = -1; new_scramble(); changed(); }
         break;
+    case A_SUBSETS: subsets = true; break;
+    case A_EVBACK: subsets = false; break;
     case A_RENAME: {
         char name[NAME_LEN];
         if (keyboard("Session name", s->name, name)) { snprintf(s->name, NAME_LEN, "%s", name); changed(); }
@@ -634,7 +656,7 @@ static void update(void) {
         return;
     }
     if (ask != ASK_NONE) return;
-    if (event_pick >= 0) { if (down & KEY_B) event_pick = -1; return; }
+    if (event_pick >= 0) { if (down & KEY_B) { if (subsets) subsets = false; else event_pick = -1; } return; }
     if (down & KEY_DRIGHT) { tab = (tab+1) % TAB_COUNT; detail = -1; }
     if (down & KEY_DLEFT)  { tab = (tab+TAB_COUNT-1) % TAB_COUNT; detail = -1; }
     if (training()) {
